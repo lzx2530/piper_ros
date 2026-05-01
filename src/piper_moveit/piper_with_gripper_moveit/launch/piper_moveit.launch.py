@@ -6,6 +6,8 @@ from launch.actions import (
     DeclareLaunchArgument,
     IncludeLaunchDescription,
 )
+from launch.conditions import IfCondition
+from launch_ros.actions import Node
 from moveit_configs_utils.launch_utils import (
     add_debuggable_node,
     DeclareBooleanLaunchArg,
@@ -22,6 +24,7 @@ def generate_launch_description():
     # 启动move_group
     my_generate_move_group_launch(ld, moveit_config)
     # 启动rviz
+    ld.add_action(DeclareBooleanLaunchArg("launch_rviz", default_value=True))
     my_generate_moveit_rviz_launch(ld, moveit_config)
 
     return ld
@@ -101,14 +104,16 @@ def my_generate_moveit_rviz_launch(ld, moveit_config):
     ]
     rviz_parameters.append({"use_sim_time": True})
 
-    add_debuggable_node(
-        ld,
-        package="rviz2",
-        executable="rviz2",
-        output="log",
-        respawn=False,
-        arguments=["-d", LaunchConfiguration("rviz_config")],
-        parameters=rviz_parameters,
+    ld.add_action(
+        Node(
+            package="rviz2",
+            executable="rviz2",
+            output="log",
+            respawn=False,
+            arguments=["-d", LaunchConfiguration("rviz_config")],
+            parameters=rviz_parameters,
+            condition=IfCondition(LaunchConfiguration("launch_rviz")),
+        )
     )
 
     return ld

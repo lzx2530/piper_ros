@@ -419,11 +419,11 @@
     </visual>
     <collision>
       <origin
-        xyz="0 0 0"
+        xyz="0 -0.040 0.012"
         rpy="0 0 0" />
       <geometry>
-        <mesh
-          filename="package://piper_description/meshes/link7.STL" />
+        <!-- Keep the planning description aligned with Gazebo's simplified grasp contact shape. -->
+        <box size="0.030 0.068 0.024" />
       </geometry>
     </collision>
   </link>
@@ -477,11 +477,11 @@
     </visual>
     <collision>
       <origin
-        xyz="0 0 0"
+        xyz="0 -0.040 0.012"
         rpy="0 0 0" />
       <geometry>
-        <mesh
-          filename="package://piper_description/meshes/link8.STL" />
+        <!-- Keep the planning description aligned with Gazebo's simplified grasp contact shape. -->
+        <box size="0.030 0.068 0.024" />
       </geometry>
     </collision>
   </link>
@@ -502,6 +502,19 @@
       upper="0"
       effort="10"
       velocity="1" />
+  </joint>
+  <link
+    name="gripper_grasp_center" />
+  <joint
+    name="gripper_base_to_grasp_center"
+    type="fixed">
+    <origin
+      xyz="0 0 0.1358"
+      rpy="0 0 0" />
+    <parent
+      link="gripper_base" />
+    <child
+      link="gripper_grasp_center" />
   </joint>
 
 <!-- controller -->

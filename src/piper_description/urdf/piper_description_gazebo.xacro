@@ -419,11 +419,11 @@
     </visual>
     <collision>
       <origin
-        xyz="0 0 0"
+        xyz="0 -0.040 0.012"
         rpy="0 0 0" />
       <geometry>
-        <mesh
-          filename="file://$(find piper_description)/meshes/link7.STL" />
+        <!-- Use a simplified finger pad to make Gazebo contact more stable than raw STL collision. -->
+        <box size="0.030 0.068 0.024" />
       </geometry>
     </collision>
   </link>
@@ -478,11 +478,11 @@
     </visual>
     <collision>
       <origin
-        xyz="0 0 0"
+        xyz="0 -0.040 0.012"
         rpy="0 0 0" />
       <geometry>
-        <mesh
-          filename="file://$(find piper_description)/meshes/link8.STL" />
+        <!-- Match link7's simplified contact shape for symmetric grasp behavior. -->
+        <box size="0.030 0.068 0.024" />
       </geometry>
     </collision>
   </link>
@@ -504,6 +504,38 @@
       effort="10"
       velocity="1" />
   </joint>
+  <link
+    name="gripper_grasp_center" />
+  <joint
+    name="gripper_base_to_grasp_center"
+    type="fixed">
+    <origin
+      xyz="0 0 0.1358"
+      rpy="0 0 0" />
+    <parent
+      link="gripper_base" />
+    <child
+      link="gripper_grasp_center" />
+  </joint>
+
+  <gazebo reference="link7">
+      <mu1>10.0</mu1>
+      <mu2>10.0</mu2>
+      <kp>1000000.0</kp>
+      <kd>50.0</kd>
+      <minDepth>0.001</minDepth>
+      <maxVel>0.0</maxVel>
+      <selfCollide>false</selfCollide>
+  </gazebo>
+  <gazebo reference="link8">
+      <mu1>10.0</mu1>
+      <mu2>10.0</mu2>
+      <kp>1000000.0</kp>
+      <kd>50.0</kd>
+      <minDepth>0.001</minDepth>
+      <maxVel>0.0</maxVel>
+      <selfCollide>false</selfCollide>
+  </gazebo>
 
   <!-- <gazebo reference="base_link">
       <material>Gazebo/Black</material>

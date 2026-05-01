@@ -21,11 +21,13 @@ find_package(ament_cmake REQUIRED)
 # further dependencies manually.
 # find_package(<dependency> REQUIRED)
 install(
-  DIRECTORY launch config scripts
+  DIRECTORY launch config scripts worlds
   DESTINATION share/${PROJECT_NAME}
 )
 install(
-  PROGRAMS scripts/joint8_ctrl.py
+  PROGRAMS
+    scripts/joint8_ctrl.py
+    scripts/controller_bringup.py
   DESTINATION lib/${PROJECT_NAME}
 )
 if(BUILD_TESTING)

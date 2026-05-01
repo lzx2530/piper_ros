@@ -39,8 +39,10 @@ class GripperMirrorController(Node):
 
     def publish_joint8_command(self):
         if self.joint7_position is not None:
-            # 计算反向值
-            joint8_position = -self.joint7_position
+            # Mirror joint7 while keeping joint8 strictly inside its URDF limits.
+            # Gazebo/controller floating point noise can otherwise produce tiny
+            # positive values such as 1e-8, which MoveIt treats as out of bounds.
+            joint8_position = max(-0.035, min(0.0, -self.joint7_position))
 
             # 创建 JointTrajectory 消息
             traj_msg = JointTrajectory()
@@ -64,7 +66,8 @@ def main(args=None):
         pass
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 if __name__ == "__main__":
     main()
