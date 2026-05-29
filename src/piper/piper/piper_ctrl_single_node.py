@@ -3,14 +3,16 @@
 # This file controls a single robotic arm node and handles the movement of the robotic arm with a gripper.
 import rclpy
 from rclpy.node import Node
+from rclpy.exceptions import ROSInterruptException
 from sensor_msgs.msg import JointState
 from std_msgs.msg import Bool
 import time
 import threading
 import argparse
 import math
+import copy
 from piper_sdk import *
-from piper_sdk import C_PiperInterface
+from piper_sdk import C_PiperInterface_V2
 from piper_msgs.msg import PiperStatusMsg, PosCmd
 from piper_msgs.srv import Enable
 from geometry_msgs.msg import Pose, PoseStamped
@@ -28,17 +30,94 @@ class PiperRosNode(Node):
         self.declare_parameter('auto_enable', False)
         self.declare_parameter('gripper_exist', True)
         self.declare_parameter('gripper_val_mutiple', 1)
+        self.declare_parameter('invert_gripper_command', False)
+        self.declare_parameter('invert_gripper_feedback', False)
+        self.declare_parameter('start_sdk_gripper_limit', False)
+        self.declare_parameter('sdk_gripper_limit_min_m', 0.0)
+        self.declare_parameter('sdk_gripper_limit_max_m', 0.07)
+        self.declare_parameter('gripper_total_width_limit_m', 0.07)
+        self.declare_parameter('command_resend_interval_sec', 0.05)
+        self.declare_parameter('unchanged_joint_pair_refresh_sec', 0.50)
+        self.declare_parameter('replay_latest_command', False)
+        self.declare_parameter('gripper_command_min_interval_sec', 0.20)
+        self.declare_parameter('gripper_command_deadband', 500)
+        self.declare_parameter('prepare_can_control_on_enable', True)
+        self.declare_parameter('enable_timeout_sec', 8.0)
+        self.declare_parameter('send_zero_pose_after_exit_teach', False)
+        self.declare_parameter('zero_pose_speed', 30)
+        self.declare_parameter('zero_pose_repeat', 5)
+        self.declare_parameter('zero_pose_command_interval_sec', 0.05)
 
         self.can_port = self.get_parameter('can_port').get_parameter_value().string_value
         self.auto_enable = self.get_parameter('auto_enable').get_parameter_value().bool_value
         self.gripper_exist = self.get_parameter('gripper_exist').get_parameter_value().bool_value
         self.gripper_val_mutiple = self.get_parameter('gripper_val_mutiple').get_parameter_value().integer_value
         self.gripper_val_mutiple = max(0, min(self.gripper_val_mutiple, 10))
+        self.invert_gripper_command = self.get_parameter(
+            'invert_gripper_command'
+        ).get_parameter_value().bool_value
+        self.invert_gripper_feedback = self.get_parameter(
+            'invert_gripper_feedback'
+        ).get_parameter_value().bool_value
+        self.start_sdk_gripper_limit = self.get_parameter(
+            'start_sdk_gripper_limit'
+        ).get_parameter_value().bool_value
+        self.sdk_gripper_limit_min_m = self.get_parameter(
+            'sdk_gripper_limit_min_m'
+        ).get_parameter_value().double_value
+        self.sdk_gripper_limit_max_m = self.get_parameter(
+            'sdk_gripper_limit_max_m'
+        ).get_parameter_value().double_value
+        self.gripper_total_width_limit_m = self.get_parameter(
+            'gripper_total_width_limit_m'
+        ).get_parameter_value().double_value
+        self.command_resend_interval_sec = self.get_parameter(
+            'command_resend_interval_sec'
+        ).get_parameter_value().double_value
+        self.unchanged_joint_pair_refresh_sec = self.get_parameter(
+            'unchanged_joint_pair_refresh_sec'
+        ).get_parameter_value().double_value
+        self.replay_latest_command = self.get_parameter(
+            'replay_latest_command'
+        ).get_parameter_value().bool_value
+        self.gripper_command_min_interval_sec = self.get_parameter(
+            'gripper_command_min_interval_sec'
+        ).get_parameter_value().double_value
+        self.gripper_command_deadband = self.get_parameter(
+            'gripper_command_deadband'
+        ).get_parameter_value().integer_value
+        self.prepare_can_control_on_enable = self.get_parameter(
+            'prepare_can_control_on_enable'
+        ).get_parameter_value().bool_value
+        self.enable_timeout_sec = self.get_parameter(
+            'enable_timeout_sec'
+        ).get_parameter_value().double_value
+        self.send_zero_pose_after_exit_teach = self.get_parameter(
+            'send_zero_pose_after_exit_teach'
+        ).get_parameter_value().bool_value
+        self.zero_pose_speed = self.get_parameter(
+            'zero_pose_speed'
+        ).get_parameter_value().integer_value
+        self.zero_pose_repeat = self.get_parameter(
+            'zero_pose_repeat'
+        ).get_parameter_value().integer_value
+        self.zero_pose_command_interval_sec = self.get_parameter(
+            'zero_pose_command_interval_sec'
+        ).get_parameter_value().double_value
 
         self.get_logger().info(f"can_port is {self.can_port}")
         self.get_logger().info(f"auto_enable is {self.auto_enable}")
         self.get_logger().info(f"gripper_exist is {self.gripper_exist}")
         self.get_logger().info(f"gripper_val_mutiple is {self.gripper_val_mutiple}")
+        self.get_logger().info(f"start_sdk_gripper_limit is {self.start_sdk_gripper_limit}")
+        self.get_logger().info(
+            "sdk_gripper_limit_range_m is [%.4f, %.4f]"
+            % (self.sdk_gripper_limit_min_m, self.sdk_gripper_limit_max_m)
+        )
+        self.get_logger().info(
+            "gripper_total_width_limit_m is %.4f"
+            % self.gripper_total_width_limit_m
+        )
         # Publishers
         self.joint_pub = self.create_publisher(JointState, 'joint_states_single', 1)
         self.joint_feedback_pub = self.create_publisher(JointState, 'joint_states_feedback', 1)
@@ -50,38 +129,350 @@ class PiperRosNode(Node):
         self.motor_srv = self.create_service(Enable, 'enable_srv', self.handle_enable_service)
         # Joint
         self.joint_states = JointState()
-        self.joint_states.name = ['joint1', 'joint2', 'joint3', 'joint4', 'joint5', 'joint6', 'gripper']
-        self.joint_states.position = [0.0] * 7
-        self.joint_states.velocity = [0.0] * 7
-        self.joint_states.effort = [0.0] * 7
+        self.joint_states.name = ['joint1', 'joint2', 'joint3', 'joint4', 'joint5', 'joint6', 'joint7', 'joint8']
+        self.joint_states.position = [0.0] * 8
+        self.joint_states.velocity = [0.0] * 8
+        self.joint_states.effort = [0.0] * 8
 
         self.joint_states_feedback = JointState()
-        self.joint_states_feedback.name = ['joint1', 'joint2', 'joint3', 'joint4', 'joint5', 'joint6', 'gripper']
-        self.joint_states_feedback.position = [0.0] * 7
-        self.joint_states_feedback.velocity = [0.0] * 7
-        self.joint_states_feedback.effort = [0.0] * 7
+        self.joint_states_feedback.name = ['joint1', 'joint2', 'joint3', 'joint4', 'joint5', 'joint6', 'joint7', 'joint8']
+        self.joint_states_feedback.position = [0.0] * 8
+        self.joint_states_feedback.velocity = [0.0] * 8
+        self.joint_states_feedback.effort = [0.0] * 8
         # Joint ctrl
         self.joint_ctrl = JointState()
-        self.joint_ctrl.name = ['joint1', 'joint2', 'joint3', 'joint4', 'joint5', 'joint6', 'gripper']
-        self.joint_ctrl.position = [0.0] * 7
-        self.joint_ctrl.velocity = [0.0] * 7
-        self.joint_ctrl.effort = [0.0] * 7
+        self.joint_ctrl.name = ['joint1', 'joint2', 'joint3', 'joint4', 'joint5', 'joint6', 'joint7', 'joint8']
+        self.joint_ctrl.position = [0.0] * 8
+        self.joint_ctrl.velocity = [0.0] * 8
+        self.joint_ctrl.effort = [0.0] * 8
         # Enable flag
         self.__enable_flag = False
+        self._shutdown_requested = False
+        self._command_lock = threading.Lock()
+        self._latest_joint_command = None
+        self._last_arm_command = None
+        self._last_gripper_command = None
+        self._last_joint_pair_commands = [None, None, None]
+        self._last_joint_pair_send_times = [0.0, 0.0, 0.0]
+        self._last_arm_send_time = 0.0
+        self._last_gripper_send_time = 0.0
+        self._last_arm_command_log_time = 0.0
+        self._command_resend_interval_sec = max(0.02, self.command_resend_interval_sec)
+        self._can_control_prepared = False
+        self._last_can_mode_send_time = 0.0
+        self._can_mode_keepalive_sec = 0.25
+        self._last_can_mode_warn_time = 0.0
+        self._pending_zero_pose_after_exit_teach = False
+        self._last_arm_prepare_time = 0.0
+        self._last_arm_prepare_log_time = 0.0
+        self._last_gripper_prepare_time = 0.0
+        self._last_gripper_prepare_log_time = 0.0
         # Create piper class and open CAN interface
-        self.piper = C_PiperInterface(can_name=self.can_port)
+        self._sanitize_gripper_limit_parameters()
+        self.piper = C_PiperInterface_V2(
+            can_name=self.can_port,
+            start_sdk_gripper_limit=self.start_sdk_gripper_limit,
+        )
         self.piper.ConnectPort()
+        if self.start_sdk_gripper_limit:
+            self.piper.SetSDKGripperRangeParam(
+                self.sdk_gripper_limit_min_m,
+                self.sdk_gripper_limit_max_m,
+            )
 
         # Start subscription thread
         self.create_subscription(PosCmd, 'pos_cmd', self.pos_callback, 1)
         self.create_subscription(JointState, 'joint_ctrl_single', self.joint_callback, 1)
         self.create_subscription(Bool, 'enable_flag', self.enable_callback, 1)
 
-        self.publisher_thread = threading.Thread(target=self.publish_thread)
+        self.publisher_thread = threading.Thread(target=self.publish_thread, daemon=True)
         self.publisher_thread.start()
 
     def GetEnableFlag(self):
         return self.__enable_flag
+
+    def _send_can_movej(self, speed: int, repeat: int = 1) -> None:
+        speed = max(1, min(int(speed), 100))
+        repeat = max(1, repeat)
+        for index in range(repeat):
+            self.piper.MotionCtrl_2(0x01, 0x01, speed, 0x00)
+            if index + 1 < repeat:
+                time.sleep(0.02)
+
+    def _prepare_can_joint_control(self, speed: int = 30) -> None:
+        """Select CAN MOVEJ mode without clearing trajectories during normal operation."""
+        if not self.prepare_can_control_on_enable:
+            return
+        speed = max(1, min(int(speed), 100))
+        self._send_can_movej(speed, repeat=3)
+        time.sleep(0.01)
+        status = self.piper.GetArmStatus().arm_status
+        exited_teach_mode = status.ctrl_mode == 0x02 or status.teach_status != 0
+        if status.ctrl_mode == 0x02 or status.teach_status != 0:
+            self.get_logger().warn("Arm is still in teach mode; sending exit-teach then CAN MOVEJ")
+            self.piper.MotionCtrl_1(0x02, 0x00, 0x02)
+            time.sleep(0.02)
+            self._send_can_movej(speed, repeat=8)
+
+        can_mode_ready = False
+        for _ in range(10):
+            status = self.piper.GetArmStatus().arm_status
+            if status.ctrl_mode == 0x01:
+                can_mode_ready = True
+                break
+            self._send_can_movej(speed, repeat=1)
+            time.sleep(0.02)
+
+        if not can_mode_ready:
+            now = time.monotonic()
+            if (now - self._last_can_mode_warn_time) > 2.0:
+                self.get_logger().warn(
+                    f"CAN MOVEJ requested but ctrl_mode is still {status.ctrl_mode}; keeping CAN MOVEJ alive"
+                )
+                self._last_can_mode_warn_time = now
+        self._can_control_prepared = can_mode_ready
+        if can_mode_ready and exited_teach_mode and self.send_zero_pose_after_exit_teach:
+            self._pending_zero_pose_after_exit_teach = True
+        self._last_can_mode_send_time = time.monotonic()
+
+    def _ensure_can_joint_control(self, speed: int = 30) -> None:
+        now = time.monotonic()
+        if not self._can_control_prepared or (now - self._last_can_mode_send_time) > self._can_mode_keepalive_sec:
+            self._prepare_can_joint_control(speed)
+        self._send_zero_pose_if_requested(speed)
+
+    def _send_zero_pose_if_requested(self, fallback_speed: int = 30) -> None:
+        if not self.send_zero_pose_after_exit_teach:
+            return
+        if not self._pending_zero_pose_after_exit_teach:
+            return
+        if not self._can_control_prepared or not self.GetEnableFlag():
+            return
+
+        zero_pose_speed = self.zero_pose_speed if self.zero_pose_speed > 0 else fallback_speed
+        zero_pose_speed = max(1, min(int(zero_pose_speed), 100))
+        repeat = max(1, int(self.zero_pose_repeat))
+        interval_sec = max(0.02, float(self.zero_pose_command_interval_sec))
+
+        self.get_logger().info(
+            "Teach mode exited; sending zero pose to realign the eye-in-hand camera"
+        )
+        self._send_can_movej(zero_pose_speed, repeat=2)
+        time.sleep(0.02)
+        for _ in range(repeat):
+            self.piper.JointCtrl(0, 0, 0, 0, 0, 0)
+            time.sleep(interval_sec)
+
+        with self._command_lock:
+            self._last_arm_command = (0, 0, 0, 0, 0, 0, zero_pose_speed)
+            self._last_arm_send_time = time.monotonic()
+
+        self._pending_zero_pose_after_exit_teach = False
+
+    def _arm_status_summary(self) -> str:
+        status = self.piper.GetArmStatus().arm_status
+        enable_list = self.piper.GetArmEnableStatus()
+        enabled = all(enable_list) if enable_list else False
+        return (
+            "enabled=%s ctrl_mode=%s teach_status=%s motion_status=%s err_code=%s"
+            % (
+                enabled,
+                status.ctrl_mode,
+                status.teach_status,
+                status.motion_status,
+                status.err_code,
+            )
+        )
+
+    def _sanitize_gripper_limit_parameters(self) -> None:
+        self.sdk_gripper_limit_min_m = max(0.0, float(self.sdk_gripper_limit_min_m))
+        self.sdk_gripper_limit_max_m = max(
+            self.sdk_gripper_limit_min_m,
+            min(float(self.sdk_gripper_limit_max_m), 0.07),
+        )
+        self.gripper_total_width_limit_m = max(
+            self.sdk_gripper_limit_min_m,
+            min(float(self.gripper_total_width_limit_m), self.sdk_gripper_limit_max_m),
+        )
+
+    def _can_bus_status_summary(self) -> str:
+        try:
+            can_bus = self.piper.GetCanBus()
+            bus = getattr(can_bus, "bus", None)
+            python_can_state = getattr(bus, "state", None)
+            return (
+                "channel=%s sdk_status=%s python_can_state=%s"
+                % (
+                    getattr(can_bus, "channel_name", self.can_port),
+                    can_bus.is_can_bus_ok(),
+                    python_can_state,
+                )
+            )
+        except Exception as exc:
+            return "unavailable: %s" % exc
+
+    def _arm_driver_ready(self) -> bool:
+        enable_list = self.piper.GetArmEnableStatus()
+        if not enable_list or not all(enable_list):
+            return False
+        status = self.piper.GetArmStatus().arm_status
+        return status.ctrl_mode == 0x01 and status.teach_status == 0
+
+    def _prepare_arm_control(self, speed: int = 30, force_reset: bool = False) -> bool:
+        now = time.monotonic()
+        if not force_reset and self._arm_driver_ready():
+            self.__enable_flag = True
+            return True
+        if not force_reset and (now - self._last_arm_prepare_time) < 0.5:
+            return self._arm_driver_ready()
+
+        if force_reset or (now - self._last_arm_prepare_log_time) > 1.0:
+            self.get_logger().warn(
+                "Preparing arm driver for control: %s" % self._arm_status_summary()
+            )
+            self._last_arm_prepare_log_time = now
+
+        ready = self._enable_arm_for_control(timeout_sec=0.6)
+        if not ready:
+            self.piper.EnableArm(7)
+            time.sleep(0.05)
+            self._prepare_can_joint_control(speed)
+            ready = self._arm_driver_ready()
+            self.__enable_flag = ready
+
+        self._last_arm_prepare_time = time.monotonic()
+        self.get_logger().info(
+            "Arm driver prepare sequence finished; status now: %s" % self._arm_status_summary()
+        )
+        return ready
+
+    def _gripper_status_summary(self) -> str:
+        status = self.piper.GetArmGripperMsgs().gripper_state.foc_status
+        return (
+            "enabled=%s homed=%s sensor_fault=%s driver_error=%s overcurrent=%s overtemp=%s"
+            % (
+                status.driver_enable_status,
+                status.homing_status,
+                status.sensor_status,
+                status.driver_error_status,
+                status.driver_overcurrent,
+                status.driver_overheating,
+            )
+        )
+
+    def _gripper_driver_ready(self) -> bool:
+        if not self.gripper_exist:
+            return False
+        status = self.piper.GetArmGripperMsgs().gripper_state.foc_status
+        return (
+            status.driver_enable_status
+            and not status.sensor_status
+            and not status.driver_error_status
+            and not status.driver_overcurrent
+            and not status.driver_overheating
+        )
+
+    def _gripper_driver_faulted(self) -> bool:
+        status = self.piper.GetArmGripperMsgs().gripper_state.foc_status
+        return (
+            status.sensor_status
+            or status.driver_error_status
+            or status.driver_overcurrent
+            or status.driver_overheating
+        )
+
+    def _prepare_gripper_control(
+        self,
+        force_reset: bool = False,
+        effective_width_raw: int = None,
+        effort: int = 1000,
+    ) -> bool:
+        if not self.gripper_exist:
+            return False
+
+        now = time.monotonic()
+        if not force_reset and self._gripper_driver_ready():
+            return True
+        if not force_reset and (now - self._last_gripper_prepare_time) < 0.5:
+            return self._gripper_driver_ready()
+
+        if force_reset or (now - self._last_gripper_prepare_log_time) > 1.0:
+            self.get_logger().warn(
+                "Preparing gripper driver for control: %s" % self._gripper_status_summary()
+            )
+            self._last_gripper_prepare_log_time = now
+
+        prepare_width = (
+            self._current_gripper_width_command()
+            if effective_width_raw is None
+            else int(clip(effective_width_raw, 0, self._gripper_total_width_limit_raw()))
+        )
+        prepare_effort = int(clip(effort, 500, 3000))
+
+        status = self.piper.GetArmGripperMsgs().gripper_state.foc_status
+        if force_reset or self._gripper_driver_faulted() or not status.driver_enable_status:
+            self.piper.GripperCtrl(prepare_width, prepare_effort, 0x02, 0)
+            time.sleep(0.08)
+        self.piper.GripperCtrl(prepare_width, prepare_effort, 0x01, 0)
+        time.sleep(0.12)
+
+        self._last_gripper_prepare_time = time.monotonic()
+        ready = False
+        for _ in range(5):
+            ready = self._gripper_driver_ready()
+            if ready:
+                break
+            time.sleep(0.06)
+        self.get_logger().info(
+            "Gripper driver prepare sequence sent effective=%d effort=%d ready=%s; status now: %s"
+            % (prepare_width, prepare_effort, ready, self._gripper_status_summary())
+        )
+        return ready
+
+    def _enable_arm_for_control(self, timeout_sec: float = None) -> bool:
+        timeout = self.enable_timeout_sec if timeout_sec is None else timeout_sec
+        deadline = time.monotonic() + max(0.5, timeout)
+        self._prepare_can_joint_control()
+        while time.monotonic() < deadline:
+            if self.piper.EnablePiper():
+                self.__enable_flag = True
+                self._prepare_can_joint_control()
+                self._prepare_gripper_control(force_reset=True)
+                self._send_zero_pose_if_requested()
+                return True
+            time.sleep(0.05)
+        enable_list = self.piper.GetArmEnableStatus()
+        self.__enable_flag = all(enable_list)
+        if self.__enable_flag:
+            self._prepare_can_joint_control()
+            self._prepare_gripper_control(force_reset=True)
+            self._send_zero_pose_if_requested()
+        return self.__enable_flag
+
+    def request_shutdown(self, reason: str = ""):
+        if self._shutdown_requested:
+            return
+        self._shutdown_requested = True
+        if reason:
+            self.get_logger().error(reason)
+            self.get_logger().error(
+                "CAN diagnostic before shutdown: %s" % self._can_bus_status_summary()
+            )
+            self.get_logger().error(
+                "Arm diagnostic before shutdown: %s" % self._arm_status_summary()
+            )
+            if self.gripper_exist:
+                self.get_logger().error(
+                    "Gripper diagnostic before shutdown: %s" % self._gripper_status_summary()
+                )
+        try:
+            self.piper.DisconnectPort()
+        except Exception:
+            pass
+        try:
+            rclpy.try_shutdown()
+        except Exception:
+            pass
 
     def publish_thread(self):
         """Publish messages from the robotic arm
@@ -105,8 +496,10 @@ class PiperRosNode(Node):
                         self.piper.GetArmLowSpdInfoMsgs().motor_5.foc_status.driver_enable_status and \
                         self.piper.GetArmLowSpdInfoMsgs().motor_6.foc_status.driver_enable_status
                     self.get_logger().info(f"Enable status:{enable_flag}")
-                    self.piper.EnableArm(7)
-                    self.piper.GripperCtrl(0, 1000, 0x01, 0)
+                    if not self._enable_arm_for_control(timeout_sec=0.2):
+                        self.piper.EnableArm(7)
+                    if self.gripper_exist:
+                        self._prepare_gripper_control(force_reset=not enable_flag)
                     if(enable_flag):
                         self.__enable_flag = True
                     self.get_logger().info("--------------------")
@@ -120,19 +513,26 @@ class PiperRosNode(Node):
                     pass
             if(elapsed_time_flag):
                 self.get_logger().info("Automatic enable timeout, exiting program")
-                rclpy.shutdown()
+                self.request_shutdown("Automatic enable timeout; piper driver is not ready")
+                break
             
             if self.piper.isOk():
+                if self.GetEnableFlag():
+                    self._ensure_can_joint_control()
+                if self.replay_latest_command:
+                    self._replay_latest_joint_command()
                 self.PublishArmState()
                 self.PublishArmJointAndGripper()
                 self.PublishArmCtrlAndGripper()
                 self.PublishArmEndPose()
             else:
-                self.get_logger().error(f"{self.can_port} is loss")
-                self.get_logger().error(f"exit...")
-                rclpy.shutdown() 
+                self.request_shutdown(f"{self.can_port} is loss")
+                break
 
-            rate.sleep()
+            try:
+                rate.sleep()
+            except ROSInterruptException:
+                break
 
     def PublishArmState(self):
         arm_status = PiperStatusMsg()
@@ -163,11 +563,72 @@ class PiperRosNode(Node):
         ros_time.nanosec = int((t - ros_time.sec) * 1e9)
         return ros_time
 
+    def _gripper_total_width_limit_m(self) -> float:
+        # Piper gripper hardware reports the total jaw opening width.
+        return self.gripper_total_width_limit_m
+
+    def _gripper_total_width_limit_raw(self) -> int:
+        return int(round(self._gripper_total_width_limit_m() * 1000 * 1000))
+
+    def _current_gripper_width_command(self) -> int:
+        raw_width = self.piper.GetArmGripperMsgs().gripper_state.grippers_angle
+        return int(clip(
+            abs(raw_width),
+            0,
+            self._gripper_total_width_limit_raw(),
+        ))
+
+    def _raw_gripper_width_to_joint_travel(self, raw_gripper_angle: float) -> float:
+        raw_total_width = clip(
+            abs(raw_gripper_angle) / 1000000,
+            0.0,
+            self._gripper_total_width_limit_m(),
+        )
+        if self.invert_gripper_feedback:
+            raw_total_width = self._gripper_total_width_limit_m() - raw_total_width
+        gripper_scale = self.gripper_val_mutiple if self.gripper_val_mutiple > 0 else 1
+        return min(0.04, raw_total_width / gripper_scale)
+
+    def _effective_gripper_width_command(self, commanded_total_width_raw: int) -> int:
+        effective_width_raw = int(clip(
+            commanded_total_width_raw,
+            0,
+            self._gripper_total_width_limit_raw(),
+        ))
+        if self.invert_gripper_command:
+            effective_width_raw = self._gripper_total_width_limit_raw() - effective_width_raw
+        return effective_width_raw
+
+    def _joint_command_to_gripper_width(self, joint_data) -> int:
+        single_finger_opening = 0.0
+        joint_positions = {
+            name: joint_data.position[idx]
+            for idx, name in enumerate(joint_data.name)
+            if idx < len(joint_data.position)
+        }
+
+        if 'joint7' in joint_positions:
+            joint7_position = joint_positions['joint7']
+            if joint7_position < 0.0:
+                single_finger_opening = max(single_finger_opening, -joint7_position)
+            else:
+                # Preserve compatibility with older positive-open command sources.
+                single_finger_opening = max(single_finger_opening, joint7_position)
+
+        if 'joint8' in joint_positions:
+            single_finger_opening = max(single_finger_opening, max(0.0, joint_positions['joint8']))
+
+        total_width = clip(
+            single_finger_opening * (self.gripper_val_mutiple if self.gripper_val_mutiple > 0 else 1),
+            0.0,
+            self._gripper_total_width_limit_m(),
+        )
+        return int(round(total_width * 1000 * 1000))
+
     def PublishArmJointAndGripper(self):
         # Assign timestamp
         # self.joint_states.header.stamp = self.get_clock().now().to_msg()
-        new_time = max(self.piper.GetArmJointMsgs().time_stamp, self.piper.GetArmHighSpdInfoMsgs().time_stamp)
-        self.joint_states.header.stamp = self.float_to_ros_time(new_time)
+        self.joint_states.header.stamp = self.get_clock().now().to_msg()
         # Here, you can set the joint positions to any value you want
         # The raw data obtained is in degrees multiplied by 1000. To convert to radians, divide by 1000, multiply by π/180, and limit to 5 decimal places
         joint_0: float = (self.piper.GetArmJointMsgs().joint_state.joint_1 / 1000) * 0.017444
@@ -176,7 +637,12 @@ class PiperRosNode(Node):
         joint_3: float = (self.piper.GetArmJointMsgs().joint_state.joint_4 / 1000) * 0.017444
         joint_4: float = (self.piper.GetArmJointMsgs().joint_state.joint_5 / 1000) * 0.017444
         joint_5: float = (self.piper.GetArmJointMsgs().joint_state.joint_6 / 1000) * 0.017444
-        joint_6: float = self.piper.GetArmGripperMsgs().gripper_state.grippers_angle / 1000000
+        # MoveIt models joint7 as the left finger slide: open is negative, close is zero.
+        # On reversed gripper hardware, both the outgoing command and the reported width
+        # need to be mirrored so ROS feedback matches the real jaw state.
+        joint_6: float = self._raw_gripper_width_to_joint_travel(
+            self.piper.GetArmGripperMsgs().gripper_state.grippers_angle
+        )
         vel_0: float = self.piper.GetArmHighSpdInfoMsgs().motor_1.motor_speed / 1000
         vel_1: float = self.piper.GetArmHighSpdInfoMsgs().motor_2.motor_speed / 1000
         vel_2: float = self.piper.GetArmHighSpdInfoMsgs().motor_3.motor_speed / 1000
@@ -190,37 +656,44 @@ class PiperRosNode(Node):
         effort_4:float = self.piper.GetArmHighSpdInfoMsgs().motor_5.effort/1000
         effort_5:float = self.piper.GetArmHighSpdInfoMsgs().motor_6.effort/1000
         effort_6:float = self.piper.GetArmGripperMsgs().gripper_state.grippers_effort/1000
-        self.joint_states.position = [joint_0,joint_1, joint_2, joint_3, joint_4, joint_5,joint_6]
-        self.joint_states.velocity = [vel_0, vel_1, vel_2, vel_3, vel_4, vel_5]
-        self.joint_states.effort = [effort_0, effort_1, effort_2, effort_3, effort_4, effort_5, effort_6]
-        
-        self.joint_states_feedback.position = [joint_0,joint_1, joint_2, joint_3, joint_4, joint_5,joint_6]
-        self.joint_states_feedback.velocity = [vel_0, vel_1, vel_2, vel_3, vel_4, vel_5]
-        self.joint_states_feedback.effort = [effort_0, effort_1, effort_2, effort_3, effort_4, effort_5, effort_6]
+        joint_7 = -joint_6
+        joint_8 = joint_6
+        self.joint_states.position = [joint_0, joint_1, joint_2, joint_3, joint_4, joint_5, joint_7, joint_8]
+        self.joint_states.velocity = [vel_0, vel_1, vel_2, vel_3, vel_4, vel_5, 0.0, 0.0]
+        self.joint_states.effort = [effort_0, effort_1, effort_2, effort_3, effort_4, effort_5, effort_6, -effort_6]
+
+        self.joint_states_feedback.position = [joint_0, joint_1, joint_2, joint_3, joint_4, joint_5, joint_7, joint_8]
+        self.joint_states_feedback.velocity = [vel_0, vel_1, vel_2, vel_3, vel_4, vel_5, 0.0, 0.0]
+        self.joint_states_feedback.effort = [effort_0, effort_1, effort_2, effort_3, effort_4, effort_5, effort_6, -effort_6]
         self.joint_states_feedback.header.stamp = self.joint_states.header.stamp
-        # 发布所有消息
+        # Keep joint-state publication alive even when a sample looks suspicious.
+        # Dropping /joint_states entirely breaks robot_state_publisher and the full TF
+        # chain, which in turn makes MoveIt and eye-in-hand perception unusable.
         if any(abs(pos) > 3.5 for pos in self.joint_states_feedback.position):
-            self.get_logger().warn("Joint state abnormal: value exceeds ±3.5 rad")
-        else:
-            self.joint_feedback_pub.publish(self.joint_states_feedback)
-            self.joint_pub.publish(self.joint_states)
+            self.get_logger().warn(
+                "Joint state abnormal: value exceeds ±3.5 rad; publishing anyway for TF continuity"
+            )
+        self.joint_feedback_pub.publish(self.joint_states_feedback)
+        self.joint_pub.publish(self.joint_states)
 
     def PublishArmCtrlAndGripper(self):
         # self.joint_ctrl.header.stamp = self.get_clock().now().to_msg()
-        new_time = max(self.piper.GetArmJointCtrl().time_stamp, self.piper.GetArmGripperCtrl().time_stamp)
-        self.joint_ctrl.header.stamp = self.float_to_ros_time(new_time)
+        self.joint_ctrl.header.stamp = self.get_clock().now().to_msg()
         joint_0: float = (self.piper.GetArmJointCtrl().joint_ctrl.joint_1/1000) * 0.017444
         joint_1: float = (self.piper.GetArmJointCtrl().joint_ctrl.joint_2/1000) * 0.017444
         joint_2: float = (self.piper.GetArmJointCtrl().joint_ctrl.joint_3/1000) * 0.017444
         joint_3: float = (self.piper.GetArmJointCtrl().joint_ctrl.joint_4/1000) * 0.017444
         joint_4: float = (self.piper.GetArmJointCtrl().joint_ctrl.joint_5/1000) * 0.017444
         joint_5: float = (self.piper.GetArmJointCtrl().joint_ctrl.joint_6/1000) * 0.017444
-        joint_6: float = self.piper.GetArmGripperCtrl().gripper_ctrl.grippers_angle/1000000
-        self.joint_ctrl.position = [joint_0, joint_1, joint_2, joint_3, joint_4, joint_5, joint_6]  # Example values
+        joint_6: float = self._raw_gripper_width_to_joint_travel(
+            self.piper.GetArmGripperCtrl().gripper_ctrl.grippers_angle
+        )
+        self.joint_ctrl.position = [joint_0, joint_1, joint_2, joint_3, joint_4, joint_5, -joint_6, joint_6]
         if any(abs(pos) > 3.5 for pos in self.joint_ctrl.position):
-            self.get_logger().warn("Joint state abnormal: value exceeds ±3.5 rad")
-        else:
-            self.joint_ctrl_pub.publish(self.joint_ctrl)
+            self.get_logger().warn(
+                "Joint control state abnormal: value exceeds ±3.5 rad; publishing anyway for diagnostics"
+            )
+        self.joint_ctrl_pub.publish(self.joint_ctrl)
     
     def PublishArmEndPose(self):
         new_time = self.piper.GetArmEndPoseMsgs().time_stamp
@@ -274,13 +747,226 @@ class PiperRosNode(Node):
         if(self.GetEnableFlag()):
             self.piper.MotionCtrl_2(0x01, 0x00, 50)
             self.piper.EndPoseCtrl(x, y, z, rx, ry, rz)
-            gripper = round(pos_data.gripper * 1000 * 1000)
-            if pos_data.gripper > 80000:
-                gripper = 80000
-            if pos_data.gripper < 0:
-                gripper = 0
+            gripper = self._effective_gripper_width_command(
+                round(clip(pos_data.gripper, 0.0, self._gripper_total_width_limit_m()) * 1000 * 1000)
+            )
             if self.gripper_exist:
+                if not self._prepare_gripper_control(effective_width_raw=gripper, effort=1000):
+                    self.get_logger().warn(
+                        "Skipping PosCmd gripper command because driver is not ready: %s"
+                        % self._gripper_status_summary()
+                    )
+                    return
                 self.piper.GripperCtrl(abs(gripper), 1000, 0x01, 0)
+
+    def _build_joint_command(self, joint_data):
+        factor = 57324.840764  # 1000*180/3.14
+
+        joint_positions = {}
+        arm_joint_names = ('joint1', 'joint2', 'joint3', 'joint4', 'joint5', 'joint6')
+        joint_6 = 0
+        arm_joints_present = set()
+        gripper_valid = False
+
+        for idx, joint_name in enumerate(joint_data.name):
+            if idx >= len(joint_data.position):
+                continue
+            joint_positions[joint_name] = round(joint_data.position[idx] * factor)
+            if joint_name in arm_joint_names:
+                arm_joints_present.add(joint_name)
+            if joint_name == 'joint7':
+                gripper_valid = True
+
+        if 'joint7' in joint_data.name:
+            gripper_index = joint_data.name.index('joint7')
+        elif len(joint_data.position) >= 7:
+            gripper_index = 6
+            gripper_valid = True
+        else:
+            gripper_index = None
+
+        if gripper_index is not None and gripper_index < len(joint_data.position):
+            joint_6 = self._joint_command_to_gripper_width(joint_data)
+
+        vel_all = 100
+        if joint_data.velocity:
+            arm_velocities = [
+                abs(joint_data.velocity[idx])
+                for idx, joint_name in enumerate(joint_data.name)
+                if joint_name in arm_joint_names
+                and idx < len(joint_data.velocity)
+                and not math.isnan(joint_data.velocity[idx])
+            ]
+            if arm_velocities and any(v > 0 for v in arm_velocities):
+                vel_all = clip(round(max(arm_velocities)), 1, 100)
+
+        gripper_effort = 1000
+        if self.gripper_exist and gripper_index is not None and gripper_index < len(joint_data.effort):
+            candidate_effort = clip(joint_data.effort[gripper_index], 0.5, 3)
+            if not math.isnan(candidate_effort):
+                gripper_effort = round(candidate_effort * 1000)
+
+        return {
+            'joint_positions': joint_positions,
+            'vel_all': vel_all,
+            'gripper': int(joint_6),
+            'gripper_effort': gripper_effort,
+            'arm_valid': all(name in arm_joints_present for name in arm_joint_names),
+            'gripper_valid': gripper_valid,
+        }
+
+    def _apply_joint_command(self, command):
+        now = time.monotonic()
+        with self._command_lock:
+            last_arm_command = copy.deepcopy(self._last_arm_command)
+            last_gripper_command = copy.deepcopy(self._last_gripper_command)
+            last_arm_send_time = self._last_arm_send_time
+            last_gripper_send_time = self._last_gripper_send_time
+
+        arm_command = (
+            command['joint_positions'].get('joint1', 0),
+            command['joint_positions'].get('joint2', 0),
+            command['joint_positions'].get('joint3', 0),
+            command['joint_positions'].get('joint4', 0),
+            command['joint_positions'].get('joint5', 0),
+            command['joint_positions'].get('joint6', 0),
+            command['vel_all'],
+        )
+        gripper_command = (
+            command['gripper'],
+            command['gripper_effort'],
+        )
+        effective_gripper_command = (
+            self._effective_gripper_width_command(command['gripper']),
+            command['gripper_effort'],
+        )
+
+        should_send_arm = (
+            command['arm_valid']
+            and (
+                last_arm_command is None
+                or (now - last_arm_send_time) >= self._command_resend_interval_sec
+            )
+        )
+        gripper_changed = (
+            last_gripper_command is None
+            or abs(effective_gripper_command[0] - last_gripper_command[0]) >= self.gripper_command_deadband
+            or effective_gripper_command[1] != last_gripper_command[1]
+        )
+        should_send_gripper = (
+            self.gripper_exist
+            and command['gripper_valid']
+            and gripper_changed
+            and (now - last_gripper_send_time) >= self.gripper_command_min_interval_sec
+        )
+
+        if not should_send_arm and not should_send_gripper:
+            return
+
+        if should_send_arm:
+            self._prepare_arm_control(command['vel_all'])
+            self._ensure_can_joint_control(command['vel_all'])
+            self._send_joint_control_frames(arm_command, now)
+            if (now - self._last_arm_command_log_time) >= 1.0:
+                self.get_logger().info(
+                    "Sent arm JointCtrl vel=%s joints=%s" %
+                    (command['vel_all'], arm_command[:6])
+                )
+                self._last_arm_command_log_time = now
+
+        if should_send_gripper:
+            gripper_ready = self._prepare_gripper_control(
+                effective_width_raw=int(effective_gripper_command[0]),
+                effort=int(effective_gripper_command[1]),
+            )
+            if not gripper_ready:
+                self.get_logger().warn(
+                    "Skipping gripper command raw=%d effective=%d because driver is not ready: %s"
+                    % (
+                        int(command['gripper']),
+                        int(effective_gripper_command[0]),
+                        self._gripper_status_summary(),
+                    )
+                )
+                should_send_gripper = False
+            else:
+                self.piper.GripperCtrl(
+                    int(effective_gripper_command[0]),
+                    effective_gripper_command[1],
+                    0x01,
+                    0,
+                )
+                self.get_logger().info(
+                    "Sent gripper command raw=%d effective=%d effort=%d invert_command=%s invert_feedback=%s"
+                    % (
+                        int(command['gripper']),
+                        int(effective_gripper_command[0]),
+                        int(effective_gripper_command[1]),
+                        self.invert_gripper_command,
+                        self.invert_gripper_feedback,
+                    )
+                )
+
+        with self._command_lock:
+            if should_send_arm:
+                self._last_arm_command = arm_command
+                self._last_arm_send_time = now
+            if should_send_gripper:
+                self._last_gripper_command = effective_gripper_command
+                self._last_gripper_send_time = now
+
+        if (
+            command['gripper'] >= self._gripper_total_width_limit_raw()
+            and self.gripper_exist
+            and should_send_gripper
+        ):
+            self.get_logger().debug(
+                "Clamped gripper command to %d" % self._gripper_total_width_limit_raw()
+            )
+
+    def _send_joint_control_frames(self, arm_command, now: float):
+        joint_pairs = (
+            (arm_command[0], arm_command[1]),
+            (arm_command[2], arm_command[3]),
+            (arm_command[4], arm_command[5]),
+        )
+        refresh_sec = max(0.05, float(self.unchanged_joint_pair_refresh_sec))
+        private_senders = (
+            getattr(self.piper, "_C_PiperInterface_V2__JointCtrl_12", None),
+            getattr(self.piper, "_C_PiperInterface_V2__JointCtrl_34", None),
+            getattr(self.piper, "_C_PiperInterface_V2__JointCtrl_56", None),
+        )
+
+        if any(sender is None for sender in private_senders):
+            self.piper.JointCtrl(*arm_command[:6])
+            return
+
+        sent_any = False
+        for index, pair in enumerate(joint_pairs):
+            pair_changed = pair != self._last_joint_pair_commands[index]
+            refresh_due = (now - self._last_joint_pair_send_times[index]) >= refresh_sec
+            if pair_changed or refresh_due:
+                private_senders[index](*pair)
+                self._last_joint_pair_commands[index] = pair
+                self._last_joint_pair_send_times[index] = now
+                sent_any = True
+                time.sleep(0.001)
+
+        if not sent_any:
+            private_senders[0](*joint_pairs[0])
+            self._last_joint_pair_commands[0] = joint_pairs[0]
+            self._last_joint_pair_send_times[0] = now
+
+    def _replay_latest_joint_command(self):
+        if not self.GetEnableFlag():
+            return
+
+        with self._command_lock:
+            if self._latest_joint_command is None:
+                return
+            command = copy.deepcopy(self._latest_joint_command)
+
+        self._apply_joint_command(command)
 
     def joint_callback(self, joint_data):
         """Callback function for joint angles
@@ -288,64 +974,12 @@ class PiperRosNode(Node):
         Args:
             joint_data (): The joint data
         """
-        factor = 57324.840764  # 1000*180/3.14
-        # self.get_logger().info(f"Received Joint States:")
+        command = self._build_joint_command(joint_data)
+        with self._command_lock:
+            self._latest_joint_command = command
 
-        # 创建一个字典来存储关节名称与位置的映射
-        joint_positions = {}
-        joint_6 = 0
-
-        # 遍历joint_data.name来映射位置
-        for idx, joint_name in enumerate(joint_data.name):
-            self.get_logger().info(f"{joint_name}: {joint_data.position[idx]}")
-            joint_positions[joint_name] = round(joint_data.position[idx] * factor)
-        
-        # 获取第7个关节的位置
-        if len(joint_data.position) >= 7:
-            # self.get_logger().info(f"joint_7: {joint_data.position[6]}")
-            joint_6 = round(joint_data.position[6] * 1000 * 1000)
-            joint_6 = joint_6 * self.gripper_val_mutiple
-
-        # 控制电机速度
         if self.GetEnableFlag():
-            if joint_data.velocity != []:
-                all_zeros = all(v == 0 for v in joint_data.velocity)
-            else:
-                all_zeros = True
-            if not all_zeros:
-                lens = len(joint_data.velocity)
-                if lens == 7:
-                    vel_all = clip(round(joint_data.velocity[6]), 1, 100)
-                    self.get_logger().info(f"vel_all: {vel_all}")
-                    self.piper.MotionCtrl_2(0x01, 0x01, vel_all)
-                else:
-                    self.piper.MotionCtrl_2(0x01, 0x01, 100)
-            else:
-                self.piper.MotionCtrl_2(0x01, 0x01, 100)
-
-            # 使用关节名称来动态控制关节
-            self.piper.JointCtrl(
-                joint_positions.get('joint1', 0),
-                joint_positions.get('joint2', 0),
-                joint_positions.get('joint3', 0),
-                joint_positions.get('joint4', 0),
-                joint_positions.get('joint5', 0),
-                joint_positions.get('joint6', 0)
-            )
-
-            # 夹爪控制
-            if self.gripper_exist:
-                if len(joint_data.effort) >= 7:
-                    gripper_effort = clip(joint_data.effort[6], 0.5, 3)
-                    # self.get_logger().info(f"gripper_effort: {gripper_effort}")
-                    if not math.isnan(gripper_effort):
-                        gripper_effort = round(gripper_effort * 1000)
-                    else:
-                        # self.get_logger().warning("Gripper effort is NaN, using default value.")
-                        gripper_effort = 1000  # 设置默认值
-                    self.piper.GripperCtrl(abs(joint_6), gripper_effort, 0x01, 0)
-                else:
-                    self.piper.GripperCtrl(abs(joint_6), 1000, 0x01, 0)
+            self._apply_joint_command(command)
 
 
     def enable_callback(self, enable_flag: Bool):
@@ -357,16 +991,15 @@ class PiperRosNode(Node):
         self.get_logger().info(f"Received enable flag:")
         self.get_logger().info(f"enable_flag: {enable_flag.data}")
         if enable_flag.data:
-            self.__enable_flag = True
-            self.piper.EnableArm(7)
+            self.__enable_flag = self._enable_arm_for_control()
             if self.gripper_exist:
-                self.piper.GripperCtrl(0, 1000, 0x02, 0)
-                self.piper.GripperCtrl(0, 1000, 0x01, 0)
+                self._prepare_gripper_control(force_reset=True)
         else:
             self.__enable_flag = False
+            self._can_control_prepared = False
             self.piper.DisableArm(7)
             if self.gripper_exist:
-                self.piper.GripperCtrl(0, 1000, 0x02, 0)
+                self.piper.GripperCtrl(self._current_gripper_width_command(), 1000, 0x02, 0)
 
     def handle_enable_service(self, req, resp):
         """Handle enable service for the robotic arm"""
@@ -390,12 +1023,18 @@ class PiperRosNode(Node):
 
             if req.enable_request:
                 enable_flag = all(enable_list)
-                self.piper.EnableArm(7)
-                self.piper.GripperCtrl(0, 1000, 0x01, 0)
+                if not enable_flag:
+                    enable_flag = self._enable_arm_for_control(timeout_sec=0.2)
+                else:
+                    self._prepare_can_joint_control()
+                if self.gripper_exist:
+                    self._prepare_gripper_control(force_reset=not enable_flag)
             else:
                 enable_flag = any(enable_list)
+                self._can_control_prepared = False
                 self.piper.DisableArm(7)
-                self.piper.GripperCtrl(0, 1000, 0x02, 0)
+                if self.gripper_exist:
+                    self.piper.GripperCtrl(self._current_gripper_width_command(), 1000, 0x02, 0)
 
             self.get_logger().info(f"Enable status: {enable_flag}")
             self.__enable_flag = enable_flag
@@ -431,4 +1070,7 @@ def main(args=None):
         pass
     finally:
         piper_single_node.destroy_node()
-        rclpy.shutdown()
+        try:
+            rclpy.try_shutdown()
+        except Exception:
+            pass

@@ -30,7 +30,7 @@ def generate_launch_description():
 
     auto_enable_arg = DeclareLaunchArgument(
         'auto_enable',
-        default_value='true',
+        default_value='false',
         description='Enable robot arm automatically'
     )
 
@@ -57,6 +57,12 @@ def generate_launch_description():
         description='gripper'
     )
 
+    command_topic_arg = DeclareLaunchArgument(
+        'command_topic',
+        default_value='/joint_command',
+        description='JointState command topic consumed by the Piper hardware node.'
+    )
+
     # Define the robot arm node
     piper_ctrl_node = Node(
         package='piper',
@@ -71,7 +77,9 @@ def generate_launch_description():
         ],
         ros_arguments=['--log-level', log_level],
         remappings=[
-            ('joint_ctrl_single', '/joint_states')
+            ('joint_ctrl_single', LaunchConfiguration('command_topic')),
+            ('joint_states_single', '/joint_states'),
+            ('joint_states_feedback', '/joint_states_feedback'),
         ]
     )
 
@@ -82,5 +90,6 @@ def generate_launch_description():
         display_xacro_launch,
         gripper_exist_arg,
         gripper_val_mutiple_arg,
+        command_topic_arg,
         piper_ctrl_node
     ])

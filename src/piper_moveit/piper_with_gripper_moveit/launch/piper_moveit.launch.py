@@ -17,9 +17,17 @@ from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description():
-    moveit_config = MoveItConfigsBuilder("piper", package_name="piper_with_gripper_moveit").to_moveit_configs()
+    link_prefix = LaunchConfiguration("link_prefix")
+    moveit_config = (
+        MoveItConfigsBuilder("piper", package_name="piper_with_gripper_moveit")
+        .robot_description(file_path="config/piper.urdf.xacro", mappings={"prefix": link_prefix})
+        .robot_description_semantic(file_path="config/piper.srdf", mappings={"prefix": link_prefix})
+        .to_moveit_configs()
+    )
 
     ld = LaunchDescription()
+    ld.add_action(DeclareLaunchArgument("link_prefix", default_value=""))
+    ld.add_action(DeclareBooleanLaunchArg("use_sim_time", default_value=True))
 
     # 启动move_group
     my_generate_move_group_launch(ld, moveit_config)
@@ -72,7 +80,7 @@ def my_generate_move_group_launch(ld, moveit_config):
         moveit_config.to_dict(),
         move_group_configuration,
     ]
-    move_group_params.append({"use_sim_time": True})
+    move_group_params.append({"use_sim_time": LaunchConfiguration("use_sim_time")})
 
     add_debuggable_node(
         ld,
@@ -102,7 +110,7 @@ def my_generate_moveit_rviz_launch(ld, moveit_config):
         moveit_config.planning_pipelines,
         moveit_config.robot_description_kinematics,
     ]
-    rviz_parameters.append({"use_sim_time": True})
+    rviz_parameters.append({"use_sim_time": LaunchConfiguration("use_sim_time")})
 
     ld.add_action(
         Node(

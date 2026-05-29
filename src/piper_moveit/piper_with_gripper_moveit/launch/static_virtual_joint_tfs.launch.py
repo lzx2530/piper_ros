@@ -1,7 +1,8 @@
-from moveit_configs_utils import MoveItConfigsBuilder
-from moveit_configs_utils.launches import generate_static_virtual_joint_tfs_launch
+from launch import LaunchDescription
+from launch.actions import DeclareLaunchArgument
 
 
 def generate_launch_description():
-    moveit_config = MoveItConfigsBuilder("piper", package_name="piper_with_gripper_moveit").to_moveit_configs()
-    return generate_static_virtual_joint_tfs_launch(moveit_config)
+    # Piper is modeled as a fixed-base arm in this MoveIt package and does not
+    # declare an SRDF virtual_joint, so there are no extra virtual TFs to publish.
+    return LaunchDescription([DeclareLaunchArgument("link_prefix", default_value="")])

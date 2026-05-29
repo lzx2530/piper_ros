@@ -20,7 +20,7 @@ def generate_launch_description():
     )
     auto_enable_arg = DeclareLaunchArgument(
         'auto_enable',
-        default_value='true',
+        default_value='false',
         description='Automatically enable the Piper node.'
     )
 
@@ -38,8 +38,50 @@ def generate_launch_description():
 
     gripper_val_mutiple_arg = DeclareLaunchArgument(
         'gripper_val_mutiple',
-        default_value='1',
+        default_value='2',
         description='gripper'
+    )
+
+    invert_gripper_command_arg = DeclareLaunchArgument(
+        'invert_gripper_command',
+        default_value='false',
+        description='Invert gripper open/close direction for reversed hardware mounting.'
+    )
+    invert_gripper_feedback_arg = DeclareLaunchArgument(
+        'invert_gripper_feedback',
+        default_value='false',
+        description='Invert gripper feedback decoding when the reported stroke direction is reversed.'
+    )
+    start_sdk_gripper_limit_arg = DeclareLaunchArgument(
+        'start_sdk_gripper_limit',
+        default_value='false',
+        description='Enable Piper SDK gripper software range limiting.'
+    )
+    sdk_gripper_limit_min_m_arg = DeclareLaunchArgument(
+        'sdk_gripper_limit_min_m',
+        default_value='0.0',
+        description='Minimum total gripper opening width in meters for SDK software limiting.'
+    )
+    sdk_gripper_limit_max_m_arg = DeclareLaunchArgument(
+        'sdk_gripper_limit_max_m',
+        default_value='0.07',
+        description='Maximum total gripper opening width in meters for SDK software limiting.'
+    )
+    gripper_total_width_limit_m_arg = DeclareLaunchArgument(
+        'gripper_total_width_limit_m',
+        default_value='0.07',
+        description='Local driver clamp for total gripper opening width in meters.'
+    )
+    send_zero_pose_after_exit_teach_arg = DeclareLaunchArgument(
+        'send_zero_pose_after_exit_teach',
+        default_value='false',
+        description='After exiting teach mode, send one zero pose to realign the arm-mounted camera.'
+    )
+
+    command_topic_arg = DeclareLaunchArgument(
+        'command_topic',
+        default_value='/joint_command',
+        description='JointState command topic consumed by the Piper hardware node.'
     )
 
     # Define the node
@@ -54,10 +96,18 @@ def generate_launch_description():
             'auto_enable': LaunchConfiguration('auto_enable'),
             'gripper_val_mutiple': LaunchConfiguration('gripper_val_mutiple'),
             'gripper_exist': LaunchConfiguration('gripper_exist'),
+            'invert_gripper_command': LaunchConfiguration('invert_gripper_command'),
+            'invert_gripper_feedback': LaunchConfiguration('invert_gripper_feedback'),
+            'start_sdk_gripper_limit': LaunchConfiguration('start_sdk_gripper_limit'),
+            'sdk_gripper_limit_min_m': LaunchConfiguration('sdk_gripper_limit_min_m'),
+            'sdk_gripper_limit_max_m': LaunchConfiguration('sdk_gripper_limit_max_m'),
+            'gripper_total_width_limit_m': LaunchConfiguration('gripper_total_width_limit_m'),
+            'send_zero_pose_after_exit_teach': LaunchConfiguration('send_zero_pose_after_exit_teach'),
         }],
         remappings=[
-            ('joint_ctrl_single', '/joint_states'),
-            # ('joint_states_feedback', '/joint_states'),
+            ('joint_ctrl_single', LaunchConfiguration('command_topic')),
+            ('joint_states_single', '/joint_states'),
+            ('joint_states_feedback', '/joint_states_feedback'),
         ]
     )
 
@@ -68,5 +118,13 @@ def generate_launch_description():
         auto_enable_arg,
         gripper_exist_arg,
         gripper_val_mutiple_arg,
+        invert_gripper_command_arg,
+        invert_gripper_feedback_arg,
+        start_sdk_gripper_limit_arg,
+        sdk_gripper_limit_min_m_arg,
+        sdk_gripper_limit_max_m_arg,
+        gripper_total_width_limit_m_arg,
+        send_zero_pose_after_exit_teach_arg,
+        command_topic_arg,
         piper_node
     ])

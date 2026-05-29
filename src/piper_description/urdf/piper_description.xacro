@@ -2,15 +2,17 @@
 <robot
   name="piper"
   xmlns:xacro="http://ros.org/wiki/xacro">
+  <xacro:arg name="prefix" default="" />
+  <xacro:property name="prefix" value="$(arg prefix)" />
 <!-- world -->
   <link name="world"/>
   <joint name="fixed_base_joint" type="fixed">
       <parent link="world"/>
-      <child link="base_link"/>
+      <child link="${prefix}base_link"/>
   </joint>
 <!-- arm -->
 <link
-    name="base_link">
+    name="${prefix}base_link">
     <inertial>
             <origin xyz="-0.00473641164191482 2.56829134630247E-05 0.041451518036016" rpy="0 0 0" />
             <mass value="1.02" />
@@ -40,8 +42,8 @@
       </geometry>
     </collision>
   </link>
-  <link
-    name="link1">
+<link
+    name="${prefix}link1">
     <inertial>
       <origin xyz="0.00032 -0.00041 -0.00348" rpy="0 0 0" />
       <mass value="0.71" />
@@ -78,9 +80,9 @@
       xyz="0 0 0.123"
       rpy="0 0 0" />
     <parent
-      link="base_link" />
+      link="${prefix}base_link" />
     <child
-      link="link1" />
+      link="${prefix}link1" />
     <axis
       xyz="0 0 1" />
     <limit
@@ -89,8 +91,8 @@
       effort="100"
       velocity="5" />
   </joint>
-  <link
-    name="link2">
+<link
+    name="${prefix}link2">
     <inertial>
       <origin xyz="0.21852 -0.00861 0.00126" rpy="0 0 0" />
       <mass value="1.16" />
@@ -128,9 +130,9 @@
       rpy="1.5708 -0.1359 -3.1416" />
       <!-- rpy="1.5708 -0.10095-0.03490659 -3.1416" /> -->
     <parent
-      link="link1" />
+      link="${prefix}link1" />
     <child
-      link="link2" />
+      link="${prefix}link2" />
     <axis
       xyz="0 0 1" />
     <limit
@@ -139,8 +141,8 @@
       effort="100"
       velocity="5" />
   </joint>
-  <link
-    name="link3">
+<link
+    name="${prefix}link3">
     <inertial>
       <origin xyz="-0.01999 -0.14808 -0.00053" rpy="0 0 0" />
       <mass value="0.5" />
@@ -178,9 +180,9 @@
       rpy="0 0 -1.7939" />
       <!-- rpy="0 0 -1.759-0.03490659" /> -->
     <parent
-      link="link2" />
+      link="${prefix}link2" />
     <child
-      link="link3" />
+      link="${prefix}link3" />
     <axis
       xyz="0 0 1" />
     <limit
@@ -189,8 +191,8 @@
       effort="100"
       velocity="5" />
   </joint>
-  <link
-    name="link4">
+<link
+    name="${prefix}link4">
     <inertial>
       <origin xyz="0.00013 -0.00076 -0.00394" rpy="0 0 0" />
       <mass value="0.38" />
@@ -227,9 +229,9 @@
       xyz="-0.021984 -0.25075 0"
       rpy="1.5708 0 0" />
     <parent
-      link="link3" />
+      link="${prefix}link3" />
     <child
-      link="link4" />
+      link="${prefix}link4" />
     <axis
       xyz="0 0 1" />
     <limit
@@ -238,8 +240,8 @@
       effort="100"
       velocity="5" />
   </joint>
-  <link
-    name="link5">
+<link
+    name="${prefix}link5">
     <inertial>
       <origin xyz="0.00018 -0.06104 -0.00227" rpy="0 0 0" />
       <mass value="0.383" />
@@ -276,9 +278,9 @@
       xyz="0 0 0"
       rpy="-1.5708 0 0" />
     <parent
-      link="link4" />
+      link="${prefix}link4" />
     <child
-      link="link5" />
+      link="${prefix}link5" />
     <axis
       xyz="0 0 1" />
     <limit
@@ -287,8 +289,8 @@
       effort="100"
       velocity="5" />
   </joint>
-  <link
-    name="link6">
+<link
+    name="${prefix}link6">
     <inertial>
       <origin xyz="-0.00003 0.00006 0.04618" rpy="0 0 0" />
       <mass value="0.007" />
@@ -325,9 +327,9 @@
       xyz="8.8259E-05 -0.091 0"
       rpy="1.5708 0 0" />
     <parent
-      link="link5" />
+      link="${prefix}link5" />
     <child
-      link="link6" />
+      link="${prefix}link6" />
     <axis
       xyz="0 0 1" />
     <limit
@@ -336,8 +338,8 @@
       effort="100"
       velocity="3" />
   </joint>
-  <link
-    name="gripper_base">
+<link
+    name="${prefix}gripper_base">
     <inertial>
       <origin
         xyz="-0.000183807162235591 8.05033155577911E-05 0.0321436689908876"
@@ -383,12 +385,12 @@
       xyz="0 0 0"
       rpy="0 0 0" />
     <parent
-      link="link6" />
+      link="${prefix}link6" />
     <child
-      link="gripper_base" />
+      link="${prefix}gripper_base" />
   </joint>
-  <link
-    name="link7">
+<link
+    name="${prefix}link7">
     <inertial>
       <origin
         xyz="0.00065123185041968 -0.0491929869131989 0.00972258769184025"
@@ -434,19 +436,19 @@
       xyz="0 0 0.1358"
       rpy="1.5708 0 0" />
     <parent
-      link="gripper_base" />
+      link="${prefix}gripper_base" />
     <child
-      link="link7" />
+      link="${prefix}link7" />
     <axis
       xyz="0 0 1" />
     <limit
-      lower="0"
-      upper="0.035"
+      lower="-0.04"
+      upper="0"
       effort="10"
       velocity="1" />
   </joint>
-  <link
-    name="link8">
+<link
+    name="${prefix}link8">
     <inertial>
       <origin
         xyz="0.000651231850419722 -0.0491929869131991 0.00972258769184024"
@@ -492,19 +494,19 @@
       xyz="0 0 0.1358"
       rpy="1.5708 0 -3.1416" />
     <parent
-      link="gripper_base" />
+      link="${prefix}gripper_base" />
     <child
-      link="link8" />
+      link="${prefix}link8" />
     <axis
       xyz="0 0 -1" />
     <limit
-      lower="-0.035"
-      upper="0"
+      lower="0"
+      upper="0.04"
       effort="10"
       velocity="1" />
   </joint>
   <link
-    name="gripper_grasp_center" />
+    name="${prefix}gripper_grasp_center" />
   <joint
     name="gripper_base_to_grasp_center"
     type="fixed">
@@ -512,9 +514,9 @@
       xyz="0 0 0.1358"
       rpy="0 0 0" />
     <parent
-      link="gripper_base" />
+      link="${prefix}gripper_base" />
     <child
-      link="gripper_grasp_center" />
+      link="${prefix}gripper_grasp_center" />
   </joint>
 
 <!-- controller -->
