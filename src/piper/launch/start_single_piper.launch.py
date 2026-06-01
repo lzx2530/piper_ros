@@ -12,6 +12,16 @@ def generate_launch_description():
         default_value='info',
         description='Logging level (debug, info, warn, error, fatal).'
     )
+    respawn_arg = DeclareLaunchArgument(
+        'respawn',
+        default_value='true',
+        description='Automatically restart the Piper node if it exits unexpectedly.'
+    )
+    respawn_delay_arg = DeclareLaunchArgument(
+        'respawn_delay',
+        default_value='2.0',
+        description='Delay in seconds before respawning the Piper node.'
+    )
     # Declare the launch arguments
     can_port_arg = DeclareLaunchArgument(
         'can_port',
@@ -77,6 +87,11 @@ def generate_launch_description():
         default_value='false',
         description='After exiting teach mode, send one zero pose to realign the arm-mounted camera.'
     )
+    can_loss_grace_sec_arg = DeclareLaunchArgument(
+        'can_loss_grace_sec',
+        default_value='0.75',
+        description='Seconds of failed Piper CAN health checks tolerated before shutting down.'
+    )
 
     command_topic_arg = DeclareLaunchArgument(
         'command_topic',
@@ -90,6 +105,10 @@ def generate_launch_description():
         executable='piper_single_ctrl',
         name='piper_ctrl_single_node',
         output='screen',
+        respawn=LaunchConfiguration('respawn'),
+        # launch_ros evaluates respawn_delay numerically inside ExecuteLocal, so a
+        # LaunchConfiguration substitution raises a TypeError when the node exits.
+        respawn_delay=2.0,
         ros_arguments=['--log-level', LaunchConfiguration('log_level')],
         parameters=[{
             'can_port': LaunchConfiguration('can_port'),
@@ -103,6 +122,7 @@ def generate_launch_description():
             'sdk_gripper_limit_max_m': LaunchConfiguration('sdk_gripper_limit_max_m'),
             'gripper_total_width_limit_m': LaunchConfiguration('gripper_total_width_limit_m'),
             'send_zero_pose_after_exit_teach': LaunchConfiguration('send_zero_pose_after_exit_teach'),
+            'can_loss_grace_sec': LaunchConfiguration('can_loss_grace_sec'),
         }],
         remappings=[
             ('joint_ctrl_single', LaunchConfiguration('command_topic')),
@@ -114,6 +134,8 @@ def generate_launch_description():
     # Return the LaunchDescription
     return LaunchDescription([
         log_level_arg,
+        respawn_arg,
+        respawn_delay_arg,
         can_port_arg,
         auto_enable_arg,
         gripper_exist_arg,
@@ -125,6 +147,7 @@ def generate_launch_description():
         sdk_gripper_limit_max_m_arg,
         gripper_total_width_limit_m_arg,
         send_zero_pose_after_exit_teach_arg,
+        can_loss_grace_sec_arg,
         command_topic_arg,
         piper_node
     ])

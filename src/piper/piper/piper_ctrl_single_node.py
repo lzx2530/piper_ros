@@ -43,6 +43,8 @@ class PiperRosNode(Node):
         self.declare_parameter('gripper_command_deadband', 500)
         self.declare_parameter('prepare_can_control_on_enable', True)
         self.declare_parameter('enable_timeout_sec', 8.0)
+        self.declare_parameter('can_loss_grace_sec', 0.75)
+        self.declare_parameter('can_loss_log_period_sec', 0.25)
         self.declare_parameter('send_zero_pose_after_exit_teach', False)
         self.declare_parameter('zero_pose_speed', 30)
         self.declare_parameter('zero_pose_repeat', 5)
@@ -92,6 +94,14 @@ class PiperRosNode(Node):
         self.enable_timeout_sec = self.get_parameter(
             'enable_timeout_sec'
         ).get_parameter_value().double_value
+        self.can_loss_grace_sec = max(
+            0.0,
+            self.get_parameter('can_loss_grace_sec').get_parameter_value().double_value,
+        )
+        self.can_loss_log_period_sec = max(
+            0.05,
+            self.get_parameter('can_loss_log_period_sec').get_parameter_value().double_value,
+        )
         self.send_zero_pose_after_exit_teach = self.get_parameter(
             'send_zero_pose_after_exit_teach'
         ).get_parameter_value().bool_value
@@ -167,6 +177,8 @@ class PiperRosNode(Node):
         self._last_arm_prepare_log_time = 0.0
         self._last_gripper_prepare_time = 0.0
         self._last_gripper_prepare_log_time = 0.0
+        self._can_loss_first_seen_time = None
+        self._last_can_loss_warn_time = 0.0
         # Create piper class and open CAN interface
         self._sanitize_gripper_limit_parameters()
         self.piper = C_PiperInterface_V2(
@@ -516,7 +528,22 @@ class PiperRosNode(Node):
                 self.request_shutdown("Automatic enable timeout; piper driver is not ready")
                 break
             
-            if self.piper.isOk():
+            try:
+                piper_ok = self.piper.isOk()
+            except Exception as exc:
+                piper_ok = False
+                now = time.monotonic()
+                if (now - self._last_can_loss_warn_time) > self.can_loss_log_period_sec:
+                    self.get_logger().warn(f"{self.can_port} health check raised: {exc}")
+                    self._last_can_loss_warn_time = now
+
+            if piper_ok:
+                if self._can_loss_first_seen_time is not None:
+                    recovered_after = time.monotonic() - self._can_loss_first_seen_time
+                    self.get_logger().info(
+                        f"{self.can_port} recovered after {recovered_after:.3f}s transient loss"
+                    )
+                    self._can_loss_first_seen_time = None
                 if self.GetEnableFlag():
                     self._ensure_can_joint_control()
                 if self.replay_latest_command:
@@ -526,8 +553,26 @@ class PiperRosNode(Node):
                 self.PublishArmCtrlAndGripper()
                 self.PublishArmEndPose()
             else:
-                self.request_shutdown(f"{self.can_port} is loss")
-                break
+                now = time.monotonic()
+                if self._can_loss_first_seen_time is None:
+                    self._can_loss_first_seen_time = now
+                    self._last_can_loss_warn_time = now
+                    self.get_logger().warn(
+                        f"{self.can_port} health check failed; waiting up to "
+                        f"{self.can_loss_grace_sec:.2f}s before shutdown"
+                    )
+                elif (now - self._can_loss_first_seen_time) >= self.can_loss_grace_sec:
+                    self.request_shutdown(
+                        f"{self.can_port} is loss for "
+                        f"{now - self._can_loss_first_seen_time:.3f}s"
+                    )
+                    break
+                elif (now - self._last_can_loss_warn_time) > self.can_loss_log_period_sec:
+                    self.get_logger().warn(
+                        f"{self.can_port} still unhealthy for "
+                        f"{now - self._can_loss_first_seen_time:.3f}s"
+                    )
+                    self._last_can_loss_warn_time = now
 
             try:
                 rate.sleep()
