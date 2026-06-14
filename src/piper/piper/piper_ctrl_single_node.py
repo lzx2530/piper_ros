@@ -43,6 +43,12 @@ class PiperRosNode(Node):
         self.declare_parameter('gripper_command_deadband', 500)
         self.declare_parameter('prepare_can_control_on_enable', True)
         self.declare_parameter('enable_timeout_sec', 8.0)
+        self.declare_parameter('auto_enable_timeout_sec', 20.0)
+        self.declare_parameter('auto_enable_feedback_wait_sec', 1.5)
+        self.declare_parameter('auto_enable_retry_interval_sec', 1.0)
+        self.declare_parameter('auto_enable_reconnect_interval_sec', 6.0)
+        self.declare_parameter('startup_piper_init', False)
+        self.declare_parameter('piper_init_after_enable', True)
         self.declare_parameter('can_loss_grace_sec', 0.75)
         self.declare_parameter('can_loss_log_period_sec', 0.25)
         self.declare_parameter('send_zero_pose_after_exit_teach', False)
@@ -94,6 +100,28 @@ class PiperRosNode(Node):
         self.enable_timeout_sec = self.get_parameter(
             'enable_timeout_sec'
         ).get_parameter_value().double_value
+        self.auto_enable_timeout_sec = max(
+            5.0,
+            self.get_parameter('auto_enable_timeout_sec').get_parameter_value().double_value,
+        )
+        self.auto_enable_feedback_wait_sec = max(
+            0.2,
+            self.get_parameter('auto_enable_feedback_wait_sec').get_parameter_value().double_value,
+        )
+        self.auto_enable_retry_interval_sec = max(
+            0.1,
+            self.get_parameter('auto_enable_retry_interval_sec').get_parameter_value().double_value,
+        )
+        self.auto_enable_reconnect_interval_sec = max(
+            1.0,
+            self.get_parameter('auto_enable_reconnect_interval_sec').get_parameter_value().double_value,
+        )
+        self.startup_piper_init = self.get_parameter(
+            'startup_piper_init'
+        ).get_parameter_value().bool_value
+        self.piper_init_after_enable = self.get_parameter(
+            'piper_init_after_enable'
+        ).get_parameter_value().bool_value
         self.can_loss_grace_sec = max(
             0.0,
             self.get_parameter('can_loss_grace_sec').get_parameter_value().double_value,
@@ -179,13 +207,18 @@ class PiperRosNode(Node):
         self._last_gripper_prepare_log_time = 0.0
         self._can_loss_first_seen_time = None
         self._last_can_loss_warn_time = 0.0
+        self._last_auto_enable_attempt_time = 0.0
+        self._last_auto_enable_reconnect_time = 0.0
+        self._last_auto_enable_wait_log_time = 0.0
+        self._piper_init_completed = False
         # Create piper class and open CAN interface
         self._sanitize_gripper_limit_parameters()
         self.piper = C_PiperInterface_V2(
             can_name=self.can_port,
             start_sdk_gripper_limit=self.start_sdk_gripper_limit,
         )
-        self.piper.ConnectPort()
+        self.piper.ConnectPort(piper_init=self.startup_piper_init)
+        self._piper_init_completed = self.startup_piper_init
         if self.start_sdk_gripper_limit:
             self.piper.SetSDKGripperRangeParam(
                 self.sdk_gripper_limit_min_m,
@@ -211,6 +244,22 @@ class PiperRosNode(Node):
             if index + 1 < repeat:
                 time.sleep(0.02)
 
+    def _exit_teach_mode_if_needed(self, timeout_sec: float = 0.5) -> bool:
+        """Request exit from teach mode and wait until the arm leaves it."""
+        status = self.piper.GetArmStatus().arm_status
+        if status.ctrl_mode != 0x02 and status.teach_status == 0:
+            return True
+
+        self.get_logger().warn("Arm is in teach mode; sending exit-teach command")
+        self.piper.MotionCtrl_1(0x02, 0x00, 0x02)
+        deadline = time.monotonic() + max(0.1, timeout_sec)
+        while time.monotonic() < deadline:
+            status = self.piper.GetArmStatus().arm_status
+            if status.ctrl_mode != 0x02 and status.teach_status == 0:
+                return True
+            time.sleep(0.02)
+        return False
+
     def _prepare_can_joint_control(self, speed: int = 30) -> None:
         """Select CAN MOVEJ mode without clearing trajectories during normal operation."""
         if not self.prepare_can_control_on_enable:
@@ -219,12 +268,13 @@ class PiperRosNode(Node):
         self._send_can_movej(speed, repeat=3)
         time.sleep(0.01)
         status = self.piper.GetArmStatus().arm_status
-        exited_teach_mode = status.ctrl_mode == 0x02 or status.teach_status != 0
-        if status.ctrl_mode == 0x02 or status.teach_status != 0:
-            self.get_logger().warn("Arm is still in teach mode; sending exit-teach then CAN MOVEJ")
-            self.piper.MotionCtrl_1(0x02, 0x00, 0x02)
-            time.sleep(0.02)
-            self._send_can_movej(speed, repeat=8)
+        was_teach_mode = status.ctrl_mode == 0x02 or status.teach_status != 0
+        exited_teach_mode = False
+        if was_teach_mode:
+            exited_teach_mode = self._exit_teach_mode_if_needed(timeout_sec=0.5)
+            if exited_teach_mode:
+                self._send_can_movej(speed, repeat=3)
+                time.sleep(0.02)
 
         can_mode_ready = False
         for _ in range(10):
@@ -296,6 +346,21 @@ class PiperRosNode(Node):
             )
         )
 
+    def _latest_feedback_age_sec(self) -> float:
+        latest_stamp = max(
+            getattr(self.piper.GetArmStatus(), "time_stamp", 0.0),
+            getattr(self.piper.GetArmJointMsgs(), "time_stamp", 0.0),
+            getattr(self.piper.GetArmLowSpdInfoMsgs(), "time_stamp", 0.0),
+            getattr(self.piper.GetArmHighSpdInfoMsgs(), "time_stamp", 0.0),
+        )
+        if latest_stamp <= 0.0:
+            return float("inf")
+        return max(0.0, time.time() - latest_stamp)
+
+    def _has_recent_arm_feedback(self, max_age_sec: float = None) -> bool:
+        age_limit = self.auto_enable_feedback_wait_sec if max_age_sec is None else max_age_sec
+        return self._latest_feedback_age_sec() <= max(0.0, age_limit)
+
     def _sanitize_gripper_limit_parameters(self) -> None:
         self.sdk_gripper_limit_min_m = max(0.0, float(self.sdk_gripper_limit_min_m))
         self.sdk_gripper_limit_max_m = max(
@@ -329,6 +394,44 @@ class PiperRosNode(Node):
             return False
         status = self.piper.GetArmStatus().arm_status
         return status.ctrl_mode == 0x01 and status.teach_status == 0
+
+    def _connect_or_reconnect_piper(self, force_can_init: bool) -> bool:
+        try:
+            self.piper.DisconnectPort()
+        except Exception:
+            pass
+        time.sleep(0.2)
+        try:
+            self.piper.ConnectPort(can_init=force_can_init, piper_init=self.startup_piper_init)
+            self._piper_init_completed = self.startup_piper_init
+            self.__enable_flag = False
+            self._can_control_prepared = False
+            self._pending_zero_pose_after_exit_teach = False
+            self._can_loss_first_seen_time = None
+            self._last_can_loss_warn_time = 0.0
+            return True
+        except Exception as exc:
+            self.get_logger().error(f"Failed to reconnect Piper CAN interface: {exc}")
+            return False
+
+    def _attempt_feedback_wake(self, speed: int = 30) -> None:
+        speed = max(1, min(int(speed), 100))
+        try:
+            self.piper.EnableArm(7)
+            time.sleep(0.05)
+            self.piper.MotionCtrl_2(0x01, 0x01, speed, 0x00)
+        except Exception as exc:
+            self.get_logger().warn(f"Wake-up ping before first feedback raised: {exc}")
+
+    def _maybe_finish_piper_init(self) -> None:
+        if self._piper_init_completed or not self.piper_init_after_enable or not self.GetEnableFlag():
+            return
+        try:
+            self.piper.PiperInit()
+            self._piper_init_completed = True
+            self.get_logger().info("Deferred PiperInit finished after arm enable")
+        except Exception as exc:
+            self.get_logger().warn(f"Deferred PiperInit raised: {exc}")
 
     def _prepare_arm_control(self, speed: int = 30, force_reset: bool = False) -> bool:
         now = time.monotonic()
@@ -444,11 +547,18 @@ class PiperRosNode(Node):
     def _enable_arm_for_control(self, timeout_sec: float = None) -> bool:
         timeout = self.enable_timeout_sec if timeout_sec is None else timeout_sec
         deadline = time.monotonic() + max(0.5, timeout)
-        self._prepare_can_joint_control()
+        self._exit_teach_mode_if_needed(timeout_sec=min(0.5, timeout))
         while time.monotonic() < deadline:
-            if self.piper.EnablePiper():
-                self.__enable_flag = True
-                self._prepare_can_joint_control()
+            enable_list = self.piper.GetArmEnableStatus()
+            arm_enabled = bool(enable_list) and all(enable_list)
+            if not arm_enabled:
+                self.piper.EnableArm(7)
+                time.sleep(0.05)
+                continue
+
+            self.__enable_flag = True
+            self._prepare_can_joint_control()
+            if self._arm_driver_ready():
                 self._prepare_gripper_control(force_reset=True)
                 self._send_zero_pose_if_requested()
                 return True
@@ -491,43 +601,67 @@ class PiperRosNode(Node):
         """
         rate = self.create_rate(200)  # 200 Hz
         enable_flag = False
-        # Set timeout (seconds)
-        timeout = 5
-        # Record the time before entering the loop
-        start_time = time.time()
-        elapsed_time_flag = False
+        enable_deadline = time.monotonic() + self.auto_enable_timeout_sec
         while rclpy.ok():
-            if(self.auto_enable):
-                while not (enable_flag):
-                    elapsed_time = time.time() - start_time
-                    self.get_logger().info("--------------------")
-                    enable_flag = self.piper.GetArmLowSpdInfoMsgs().motor_1.foc_status.driver_enable_status and \
-                        self.piper.GetArmLowSpdInfoMsgs().motor_2.foc_status.driver_enable_status and \
-                        self.piper.GetArmLowSpdInfoMsgs().motor_3.foc_status.driver_enable_status and \
-                        self.piper.GetArmLowSpdInfoMsgs().motor_4.foc_status.driver_enable_status and \
-                        self.piper.GetArmLowSpdInfoMsgs().motor_5.foc_status.driver_enable_status and \
-                        self.piper.GetArmLowSpdInfoMsgs().motor_6.foc_status.driver_enable_status
-                    self.get_logger().info(f"Enable status:{enable_flag}")
-                    if not self._enable_arm_for_control(timeout_sec=0.2):
-                        self.piper.EnableArm(7)
-                    if self.gripper_exist:
-                        self._prepare_gripper_control(force_reset=not enable_flag)
-                    if(enable_flag):
-                        self.__enable_flag = True
-                    self.get_logger().info("--------------------")
-                    # Check if the timeout has been exceeded
-                    if elapsed_time > timeout:
-                        self.get_logger().info("Timeout....")
-                        elapsed_time_flag = True
-                        enable_flag = True
+            if self.auto_enable and not enable_flag:
+                now = time.monotonic()
+                if not self._has_recent_arm_feedback():
+                    if (now - self._last_auto_enable_wait_log_time) > 1.0:
+                        feedback_age = self._latest_feedback_age_sec()
+                        if math.isfinite(feedback_age):
+                            self.get_logger().warn(
+                                f"Waiting for fresh Piper feedback before auto-enable; latest sample age={feedback_age:.3f}s"
+                            )
+                        else:
+                            self.get_logger().warn(
+                                "Waiting for first Piper feedback before auto-enable"
+                            )
+                        self._last_auto_enable_wait_log_time = now
+                    if (now - self._last_auto_enable_attempt_time) >= self.auto_enable_retry_interval_sec:
+                        self.get_logger().warn(
+                            "No fresh Piper feedback yet; sending wake-up enable ping"
+                        )
+                        self._attempt_feedback_wake()
+                        self._last_auto_enable_attempt_time = time.monotonic()
+                    if now >= enable_deadline:
+                        if (now - self._last_auto_enable_reconnect_time) >= self.auto_enable_reconnect_interval_sec:
+                            self.get_logger().warn(
+                                "Auto-enable timed out while waiting for feedback; reconnecting Piper CAN interface"
+                            )
+                            if self._connect_or_reconnect_piper(force_can_init=True):
+                                self._last_auto_enable_reconnect_time = time.monotonic()
+                            enable_deadline = time.monotonic() + self.auto_enable_timeout_sec
+                    try:
+                        rate.sleep()
+                    except ROSInterruptException:
                         break
-                    time.sleep(1)
-                    pass
-            if(elapsed_time_flag):
-                self.get_logger().info("Automatic enable timeout, exiting program")
-                self.request_shutdown("Automatic enable timeout; piper driver is not ready")
-                break
-            
+                    continue
+
+                if (now - self._last_auto_enable_attempt_time) >= self.auto_enable_retry_interval_sec:
+                    self.get_logger().info("--------------------")
+                    enable_list = self.piper.GetArmEnableStatus()
+                    enable_flag = bool(enable_list) and all(enable_list)
+                    self.get_logger().info(f"Enable status:{enable_flag}")
+                    if not enable_flag:
+                        enable_flag = self._enable_arm_for_control(timeout_sec=min(0.5, self.enable_timeout_sec))
+                        if not enable_flag and now >= enable_deadline:
+                            if (now - self._last_auto_enable_reconnect_time) >= self.auto_enable_reconnect_interval_sec:
+                                self.get_logger().warn(
+                                    "Automatic enable timed out; reconnecting Piper CAN interface and retrying"
+                                )
+                                if self._connect_or_reconnect_piper(force_can_init=True):
+                                    self._last_auto_enable_reconnect_time = time.monotonic()
+                                enable_deadline = time.monotonic() + self.auto_enable_timeout_sec
+                    if enable_flag:
+                        self.__enable_flag = True
+                        self._prepare_can_joint_control()
+                        if self.gripper_exist:
+                            self._prepare_gripper_control(force_reset=True)
+                        self._maybe_finish_piper_init()
+                        enable_deadline = time.monotonic() + self.auto_enable_timeout_sec
+                    self.get_logger().info("--------------------")
+                    self._last_auto_enable_attempt_time = time.monotonic()
+
             try:
                 piper_ok = self.piper.isOk()
             except Exception as exc:
@@ -546,6 +680,7 @@ class PiperRosNode(Node):
                     self._can_loss_first_seen_time = None
                 if self.GetEnableFlag():
                     self._ensure_can_joint_control()
+                    self._maybe_finish_piper_init()
                 if self.replay_latest_command:
                     self._replay_latest_joint_command()
                 self.PublishArmState()
